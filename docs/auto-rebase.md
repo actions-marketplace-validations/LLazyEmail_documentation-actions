@@ -64,7 +64,7 @@ jobs:
 | `report-conflicts` | `false` | When `rebase-conflicts` is off, a conflicting PR gets a trial rebase in a throwaway clone (never pushed) and **one** comment per head SHA listing the conflicting files. The job does not fail for reported conflicts. |
 | `comment-on-update` | `true` | Set `false` on push runs to avoid a "branch updated" comment on every merge. |
 | `merge-fallback` | `false` | Only with `rebase-conflicts: true`. When the git rebase conflicts (for example the branch already merged `main` and the replayed commit clashes with adjacent lines) but GitHub reports the PR as mergeable, request a normal merge update (update-branch API, no force-push) instead of failing. Needs the DA release that adds it: on an older tag the caller run fails with an invalid-input error, so pass it only after the `@v2` tag includes it. |
-| secret `AUTO_REBASE_TOKEN` | unset | Optional fine-grained PAT or GitHub App token. Branch updates made with the default `GITHUB_TOKEN` do **not** re-trigger `pull_request` CI, so required checks can look stale. Add the secret yourself in repo settings; the workflow falls back to `GITHUB_TOKEN`. |
+| secret `AUTO_REBASE_TOKEN` | unset | Optional fine-grained PAT or GitHub App token. Branch updates made with the default `GITHUB_TOKEN` do **not** re-trigger `pull_request` CI, so required checks can look stale. Add the secret yourself in repo settings; the workflow falls back to `GITHUB_TOKEN`. Scopes: see [Token permissions](#auto_rebase_token-permissions). |
 
 Notes:
 
@@ -152,9 +152,12 @@ two PRs append to the same list, so `supersede-union-paths` (for example
 **only** when the contributor's change to that file adds lines and deletes none.
 Edits to existing lines are never auto-resolved.
 
-When it runs: for fork PRs only (same-repo branches keep the normal behavior),
-when the PR is `dirty` (conflicting), or when it is behind and update-branch
-is refused. It works in scheduled sweeps as well as targeted dispatches.
+When it runs: for fork PRs that are `dirty` (conflicting), or behind with
+update-branch refused, in scheduled sweeps as well as targeted dispatches.
+
+The same globs also apply to **same-repo** updates (sweeps, `rebase-conflicts`,
+`merge-fallback`). A supersede PR that later conflicts in the same list file
+keeps both entries, instead of stopping with "Needs a person".
 
 Requirements: "Allow GitHub Actions to create and approve pull requests" must
 be enabled (repository or organization Actions settings), or PR creation fails
@@ -213,11 +216,144 @@ plain `Auto-rebase: Failed: …` comment.
   and pushes the merge commit as a fast-forward (no force-push).
 - After an update that dropped files, the PR gets a comment listing them.
 
-**`fail-on-conflict: false`** turns unresolvable conflicts into a warning: the job stays
-green, and the PR still gets the report. The default `true` keeps today's red job.
+**`fail-on-conflict: false`** turns unresolvable conflicts from a `rebase-conflicts`
+attempt into a warning: the job stays green, and the PR still gets the report. The
+default `true` keeps today's red job. If `fail-on-skipped-conflicts` is also on, the
+run still goes red: the PR has an open conflict. That combination is how awesome-email-marketing
+was set up, and a dispatch with `rebase-conflicts: true` on 4 December 2026 still ended
+green for [PR #488](https://github.com/LLazyEmail/awesome-email-marketing/pull/488)
+([run](https://github.com/LLazyEmail/awesome-email-marketing/actions/runs/47392330739/job/145248717845))
+after both the rebase and the merge-fallback stopped on an addition-only conflict in
+`website/docs/tools/deliverability-tools.md`.
 **`conflict-label`** (for example `has-conflicts`, the label `reusable-label-conflicts` uses)
 is added to PRs with unresolvable conflicts and removed after a successful update or
-once the PR no longer conflicts.
+once the PR no longer conflicts. Since the release after v2.15.3 it's also added to
+conflicting PRs that a scheduled sweep **skips** (and the `report-conflicts` path). Before,
+those returned early and never got the label.
+
+## Generated files (`generated-paths`)
+
+Case: atherdon/fuck-ecoflow, run 45990681130 (27 November 2026, 13:28 Kyiv time). The
+sweep went red (`fail-on-skipped-conflicts: true`) because three PRs (#171, #174, #175)
+were `dirty`, and the log only said `Skipped: conflicts need a manual rebase…`. A local
+merge of `main` showed why: every PR had committed its own copy of `docs/pages-index.md`,
+which the docs-index job rewrites on `main` after every merge, so parallel PRs always
+conflict there. #174 and #175 also added redirects at the same spot in `docusaurus.config.js`.
+
+`generated-paths` (opt-in, off by default) names such files:
+
+- A conflict in a matching file is resolved by taking the base branch's version (or
+  dropping the file if the base has none). That's safe for generated output: the base
+  branch regenerates it after the PR merges.
+- In a scheduled sweep, a conflicting **same-repo** PR whose conflicts are **all** in
+  `generated-paths` is merge-updated: `main` is merged into the branch locally and the merge
+  commit is pushed as a fast-forward (no force-push, existing commits stay reviewable).
+  `resolve-deleted-on-main` is not applied in sweeps. Mixed conflicts are never partially
+  resolved: the PR is skipped as before, and the skip message names every conflicting file.
+- With `rebase-conflicts: true`, each replayed commit takes the base version of generated
+  files; with `merge-fallback: true`, the local merge fallback uses the same resolver.
+- `regenerate-command` (optional) then runs in the updated checkout, e.g.
+  `node ./scripts/generate-docs-index.mjs`. Changed files matching `generated-paths` are
+  committed as one extra `chore: regenerate generated files…` commit; anything else the
+  command touches is discarded. Dependencies are not installed, so use a dependency-free
+  script or include the install in the command. Tokens and `INPUT_*` variables are removed
+  from its environment, and it never runs for fork PRs. If it fails, nothing is pushed and
+  the job reports `regenerate-command failed`.
+
+Even without `generated-paths`, a sweep now names the conflicting files of each PR it skips
+(`list-skipped-conflicts`, default `true`), found with a throwaway local merge that pushes
+nothing. For the run above the annotation would read:
+
+```text
+#175: Skipped: conflicts need a manual rebase or a dispatch with rebase-conflicts: true
+Conflicting files:
+- docs/pages-index.md: both the PR and `main` changed the same lines
+- docusaurus.config.js: both the PR and `main` changed the same lines
+```
+
+```yaml
+jobs:
+  rebase:
+    uses: LLazyEmail/documentation-actions/.github/workflows/reusable-auto-rebase.yml@v2
+    with:
+      conflict-label: has-conflicts
+      fail-on-skipped-conflicts: true
+      generated-paths: docs/pages-index.md
+      regenerate-command: node ./scripts/generate-docs-index.mjs
+    secrets: inherit
+```
+
+Branch updates pushed with `GITHUB_TOKEN` don't re-run `pull_request` CI; pass
+`AUTO_REBASE_TOKEN` (see below) so the merged branch gets fresh checks.
+
+## AUTO_REBASE_TOKEN permissions
+
+A fine-grained personal access token limited to the one repository (Settings → Developer
+settings → Fine-grained tokens), saved as the repository secret `AUTO_REBASE_TOKEN`
+(repo Settings → Secrets and variables → Actions → New repository secret). Repository permissions:
+
+| Permission | Access | Used for |
+| --- | --- | --- |
+| Contents | Read and write | `update-branch`, rebase and merge pushes, `supersede/pr-N` branches |
+| Pull requests | Read and write | reading PRs, opening supersede PRs, PR labels and comments |
+| Issues | Read and write | labels (`has-conflicts`, `checks-failing`) and comments, which go through the issues API |
+| Checks | Read | failing check names for `report-failing-checks` |
+| Commit statuses | Read | failing commit statuses for `report-failing-checks` |
+| Workflows | Read and write | only if PRs edit `.github/workflows/**`; without it, pushing such a rebased branch is rejected |
+| Metadata | Read | added automatically |
+
+Branch updates made with this token re-run `pull_request` CI. Updates made with
+`GITHUB_TOKEN` don't. Never commit the token; rotate it before it expires.
+
+## Why a sweep can be green while a PR still has conflicts
+
+Case: atherdon/fuck-ecoflow, 26 November 2026. The scheduled run at 18:04 Kyiv time
+started before #149 existed (opened 23:00) and only saw #99 and #100. The run Arthur
+dispatched at 23:09 saw #149, which was `dirty` (merge conflicts; its checks were green),
+and logged `##[warning]#149: Skipped: conflicts need a manual rebase or a dispatch with
+rebase-conflicts: true`. The job still ended **success**:
+
+- In a sweep (no `pr-numbers`, no `rebase-conflicts`), a conflicting PR is skipped on
+  purpose. Rebasing without owner approval is unsafe, and commenting every 6 hours is
+  noise. `fail-on-conflict` only applies to conflicts hit **during** a rebase, so it
+  didn't apply here.
+- That caller sets no `conflict-label` and no `report-conflicts`, so nothing on the PR
+  changed. And even with `conflict-label`, the skip path returned before labelling (fixed).
+
+What each run now does by default: the **Overview** table in the job summary lists every
+PR with its status, and one extra warning names all skipped conflicting PRs.
+
+To make it louder, opt in to any of these:
+
+| Want | Set |
+| --- | --- |
+| A label on the PR | `conflict-label: has-conflicts` |
+| One comment per head SHA listing the conflicting files | `report-conflicts: true` |
+| A red run while any PR has conflicts | `fail-on-skipped-conflicts: true` (covers skipped PRs and, with `report-conflicts`, reported ones) |
+| A warning, a summary column and an optional label for PRs whose checks are red | `report-failing-checks: true` (+ `failing-checks-label: checks-failing`) |
+
+`report-failing-checks` reads check runs and commit statuses on the PR head.
+
+There is a workaround that does **not** need `AUTO_REBASE_TOKEN` for check names: call the
+composite action `LLazyEmail/documentation-actions/actions/auto-rebase` directly (not the
+reusable workflow) and grant `checks: read` and `statuses: read` on the job, in addition
+to `contents: write` and `pull-requests: write`. The default `GITHUB_TOKEN` can then list
+check names. The reusable workflow cannot request `checks` or `statuses` itself: adding
+those permissions would fail existing callers that don't grant them. Reusable-workflow
+callers still pass `AUTO_REBASE_TOKEN` for names, or fall back to GitHub's
+`mergeable_state` (`unstable`), which also counts pending checks. Reporting checks never
+fails the run.
+
+`AUTO_REBASE_TOKEN` is still required if you want bot-updated branches to re-trigger
+`pull_request` CI; `GITHUB_TOKEN` pushes never do.
+
+A later case of a green run hiding a conflict: LLazyEmail/content-marketing, 28 November
+2026, 02:43 Kyiv time. [PR #163](https://github.com/LLazyEmail/content-marketing/pull/163)
+was `dirty` (conflicts in `LI/published.md` and `LI/images/A -/README.md`). The dispatched
+[run](https://github.com/LLazyEmail/content-marketing/actions/runs/46089431314) saw it,
+listed the files, wrote two warnings, and still ended **success**. The caller had just
+started using the composite action (`@main`) and had not set `fail-on-skipped-conflicts`.
+This was not a token limitation: merge conflicts are visible without one.
 
 ```yaml
 jobs:
@@ -233,6 +369,28 @@ jobs:
 
 These inputs need the DA release that adds them. On an older `@v2` tag, passing them
 fails the caller with an invalid-input error.
+
+Callers of the composite action can pass the same inputs immediately (they follow `@main`
+or a SHA, not a workflow input schema) and can grant check-read permissions:
+
+```yaml
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+jobs:
+  rebase:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: LLazyEmail/documentation-actions/actions/auto-rebase@main
+        with:
+          conflict-label: has-conflicts
+          fail-on-skipped-conflicts: true
+          report-failing-checks: true
+          failing-checks-label: checks-failing
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+```
 
 ## Renovate and Dependabot PRs: delegate the rebase
 

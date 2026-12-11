@@ -38,12 +38,25 @@ function conflictKind(code, op) {
   if (code === 'UD') return op === 'rebase' ? 'deleted-in-pr' : 'deleted-on-main';
   return 'content';
 }
-function unquote(file) {
-  return file.startsWith('"') ? JSON.parse(file) : file;
+// `git status --porcelain` quotes paths with non-ASCII bytes or special characters as C
+// strings with octal escapes ("docs/\320\257\320\272 ...md"), which JSON.parse cannot read
+// ("Bad escaped character in JSON"). With -z paths are never quoted: entries are separated by
+// NUL, and a rename/copy entry (R or C) is followed by one extra field, the original path.
+function statusEntries(git, untracked = 'no') {
+  const out = git('status', '--porcelain=v1', '-z', `--untracked-files=${untracked}`);
+  // Real git always NUL-terminates with -z; newline-separated output (test doubles) still parses.
+  const fields = out.split(out.includes('\0') ? '\0' : '\n');
+  const entries = [];
+  for (let i = 0; i < fields.length; i++) {
+    if (!fields[i]) continue;
+    const code = fields[i].slice(0, 2);
+    entries.push({code, file: fields[i].slice(3)});
+    if (/[RC]/.test(code)) i++;
+  }
+  return entries;
 }
 function classifyConflicts(git, op, baseRef) {
-  return git('status', '--porcelain=v1', '--untracked-files=no').split('\n')
-    .map(line => ({code: line.slice(0, 2), file: unquote(line.slice(3))}))
+  return statusEntries(git, 'no')
     .filter(e => /^(DD|AU|UD|UA|DU|AA|UU)$/.test(e.code))
     .map(e => { const kind = conflictKind(e.code, op); return {file: e.file, kind, note: CONFLICT_NOTES[kind](baseRef)}; });
 }
@@ -53,6 +66,100 @@ function describeConflicts(conflicts) {
 // Opt-in resolver: a file the base branch deleted and the PR only modified is dropped
 // (the deletion wins), restricted to resolve-deleted-paths. Never the other direction.
 const resolvableDeletion = (c, paths) => c.kind === 'deleted-on-main' && paths.some(re => re.test(c.file));
+// Opt-in resolver for generated files (generated-paths), such as docs/pages-index.md that a
+// docs-index job rewrites on main after every merge: any conflict there is resolved by taking
+// the base branch's version (or dropping the file when the base has none). The base branch
+// regenerates it after the PR merges; regenerate-command can also rebuild it right away.
+const isGenerated = (c, paths) => paths.some(re => re.test(c.file));
+const inUnionPaths = (c, paths) => (c.kind === 'content' || c.kind === 'both-added') && paths.some(re => re.test(c.file));
+function stageText(git, n, file) {
+  try { return git('show', `:${n}:${file}`); } catch { return ''; }
+}
+// Addition-only vs the merge base (stage 1): every base line is still present, in order.
+function onlyAdded(base, side) {
+  const baseLines = String(base).split(/\n/);
+  if (baseLines.length === 1 && baseLines[0] === '') return true;
+  let i = 0;
+  for (const line of String(side).split(/\n/)) {
+    if (i < baseLines.length && line === baseLines[i]) i++;
+  }
+  return i === baseLines.length;
+}
+function unionText(git, file) {
+  const base = stageText(git, 1, file);
+  const ours = stageText(git, 2, file);
+  const theirs = stageText(git, 3, file);
+  if (!onlyAdded(base, ours) || !onlyAdded(base, theirs)) return null;
+  const dir = git('rev-parse', '--show-toplevel').trim();
+  const paths = [1, 2, 3].map(n => {
+    const p = path.join(os.tmpdir(), `auto-rebase-union-${n}-${path.basename(file)}`);
+    fs.writeFileSync(p, n === 1 ? base : n === 2 ? ours : theirs);
+    return p;
+  });
+  try { return git('merge-file', '-p', '--union', paths[1], paths[0], paths[2]); }
+  finally { for (const p of paths) try { fs.rmSync(p); } catch { /* ignore */ } }
+}
+const resolvableUnion = (c, git, paths) => inUnionPaths(c, paths) && unionText(git, c.file) != null;
+const resolvable = (conflicts, {resolveDeleted, resolvePaths, generatedPaths, unionPaths}, git) => conflicts.length > 0 &&
+  conflicts.every(c => (resolveDeleted && resolvableDeletion(c, resolvePaths)) || isGenerated(c, generatedPaths)
+    || (git && resolvableUnion(c, git, unionPaths || [])));
+// Resolve one step. During a rebase the base is "ours" (index stage 2); during a merge of the
+// base into the PR branch it is "theirs" (stage 3).
+function resolveStep(git, conflicts, op, {resolveDeleted, resolvePaths, unionPaths = []}, dropped, generated, unioned) {
+  const stage = op === 'rebase' ? 2 : 3;
+  for (const c of conflicts) {
+    if (unioned && resolvableUnion(c, git, unionPaths)) {
+      const text = unionText(git, c.file);
+      fs.writeFileSync(path.join(git('rev-parse', '--show-toplevel').trim(), c.file), text);
+      git('add', '--', c.file);
+      unioned.add(c.file);
+      continue;
+    }
+    if (resolveDeleted && resolvableDeletion(c, resolvePaths)) { git('rm', '-q', '--', c.file); dropped.add(c.file); continue; }
+    let onBase = true;
+    try { git('cat-file', '-e', `:${stage}:${c.file}`); } catch { onBase = false; }
+    if (onBase) { git('checkout', op === 'rebase' ? '--ours' : '--theirs', '--', c.file); git('add', '--', c.file); }
+    else git('rm', '-q', '--', c.file);
+    generated.add(c.file);
+  }
+}
+// The regenerate command runs on the PR's own code, so it gets an environment without
+// tokens (the git credentials live only in the git() wrapper's env) and never runs for fork PRs.
+const SECRET_ENV = /TOKEN|SECRET|PASSWORD|^INPUT_|^GIT_CONFIG_|^ACTIONS_(RUNTIME|ID_TOKEN|CACHE)/i;
+function cleanEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !SECRET_ENV.test(key)));
+}
+// Run regenerate-command, then commit only the files matching generated-paths that it changed;
+// anything else it touched is discarded. Returns the committed files. Throws on failure.
+function regenerate(dir, git, {regenerateCommand, generatedPaths, baseRef, run = execFileSync}) {
+  try {
+    run('bash', ['-c', regenerateCommand], {cwd: dir, env: cleanEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10 * 60 * 1000});
+  } catch (err) {
+    const detail = String(err.stderr || err.stdout || err.message || '').trim().split('\n').slice(-5).join('\n');
+    throw new Error(`regenerate-command failed (nothing pushed): ${detail}`);
+  }
+  const changed = statusEntries(git, 'all').map(e => e.file);
+  const files = changed.filter(file => generatedPaths.some(re => re.test(file)));
+  if (files.length) git('add', '-A', '--', ...files);
+  try { git('checkout', '-q', '--', '.'); } catch { /* nothing tracked changed */ }
+  try { git('clean', '-fdq'); } catch { /* nothing untracked */ }
+  let staged = false;
+  try { git('diff', '--cached', '--quiet'); } catch { staged = true; }
+  if (!staged) return [];
+  git('commit', '-q', '--no-verify', '-m', `chore: regenerate generated files after updating from ${baseRef}\n\nauto-rebase regenerate-command: ${regenerateCommand}\nFiles: ${files.join(', ')}`);
+  return files;
+}
+function maybeRegenerate(pr, dir, git, generated, {regenerateCommand = '', generatedPaths = [], regenerateRun}) {
+  if (!generated.size || !regenerateCommand.trim() || isFork(pr)) return [];
+  return regenerate(dir, git, {regenerateCommand, generatedPaths, baseRef: pr.base.ref, ...(regenerateRun ? {run: regenerateRun} : {})});
+}
+function resolvedSuffix(baseRef, dropped, generated, regenerated, regenerateCommand, unioned = []) {
+  let text = dropped.length ? `; accepted deletion on ${baseRef} of: ${dropped.join(', ')}` : '';
+  if (generated.length) text += `; took ${baseRef}'s version of generated: ${generated.join(', ')}`;
+  if (unioned.length) text += `; union-merged: ${unioned.join(', ')}`;
+  if (regenerated.length) text += `; regenerated with \`${regenerateCommand}\`: ${regenerated.join(', ')}`;
+  return text;
+}
 const conflictMessage = (verb, conflicts) => `${verb} conflicts (aborted):\n${describeConflicts(conflicts)}`;
 function gitSession(pr, token, remoteUrl) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-rebase-'));
@@ -80,58 +187,80 @@ const defaultRemote = full => `https://github.com/${full}.git`;
 // push: false runs a throwaway trial rebase that only reports conflicting files.
 // resolveDeleted: accept base-branch deletions of files the PR only modified, when every
 // conflict of a step is of that kind and matches resolvePaths; otherwise abort as before.
-function gitRebase(pr, token, {push = true, resolveDeleted = false, resolvePaths = [], remoteUrl = defaultRemote} = {}) {
+// generatedPaths: conflicts in these files take the base branch's version (see isGenerated);
+// regenerateCommand then rebuilds them in one extra commit (same-repo PRs only).
+function gitRebase(pr, token, {push = true, resolveDeleted = false, resolvePaths = [], generatedPaths = [], unionPaths = [], regenerateCommand = '', regenerateRun, remoteUrl = defaultRemote} = {}) {
   checkHead(pr, push);
-  const {git, base, done} = gitSession(pr, token, remoteUrl);
+  const {dir, git, base, done} = gitSession(pr, token, remoteUrl);
   const dropped = new Set();
+  const generated = new Set();
+  const unioned = new Set();
+  const options = {resolveDeleted, resolvePaths, generatedPaths, unionPaths};
   try {
     let running = true;
     try { git('rebase', base); running = false; } catch { /* resolve below */ }
     for (let step = 0; running && step < 500; step++) {
       const conflicts = classifyConflicts(git, 'rebase', pr.base.ref);
-      const resolvable = resolveDeleted && conflicts.length > 0 && conflicts.every(c => resolvableDeletion(c, resolvePaths));
-      if (!resolvable) {
+      if (!resolvable(conflicts, options, git)) {
         try { git('rebase', '--abort'); } catch { /* nothing to abort */ }
         return {ok: false, conflicts, files: conflicts.map(c => c.file),
           message: conflicts.length ? conflictMessage('Rebase', conflicts) : 'Rebase failed and was aborted; inspect workflow logs'};
       }
-      for (const c of conflicts) { git('rm', '-q', '--', c.file); dropped.add(c.file); }
+      resolveStep(git, conflicts, 'rebase', options, dropped, generated, unioned);
       let empty = true;
       try { git('diff', '--cached', '--quiet'); } catch { empty = false; }
       try { git('rebase', empty ? '--skip' : '--continue'); running = false; } catch { /* next conflicting commit */ }
     }
     if (running) { try { git('rebase', '--abort'); } catch { /* ignore */ } return {ok: false, conflicts: [], files: [], message: 'Rebase did not finish; aborted'}; }
     const droppedList = [...dropped];
-    const suffix = droppedList.length ? `; accepted deletion on ${pr.base.ref} of: ${droppedList.join(', ')}` : '';
-    if (!push) return {ok: true, files: [], dropped: droppedList, message: `Trial rebase applied cleanly${suffix}; nothing pushed`};
+    const generatedList = [...generated];
+    const unionedList = [...unioned];
+    if (!push) return {ok: true, files: [], dropped: droppedList, generated: generatedList, unioned: unionedList,
+      message: `Trial rebase applied cleanly${resolvedSuffix(pr.base.ref, droppedList, generatedList, [], regenerateCommand, unionedList)}; nothing pushed`};
+    const regenerated = maybeRegenerate(pr, dir, git, generated, {regenerateCommand, generatedPaths, regenerateRun});
     if (git('rev-parse', 'HEAD^{tree}').trim() === git('rev-parse', `${base}^{tree}`).trim()) throw new Error('Refusing to push a branch identical to its base');
     git('push', '-q', `--force-with-lease=refs/heads/${pr.head.ref}:${pr.head.sha}`, 'head', `HEAD:refs/heads/${pr.head.ref}`);
-    return {ok: true, dropped: droppedList, message: `Rebased onto base and pushed with an explicit SHA lease${suffix}`};
+    return {ok: true, dropped: droppedList, generated: generatedList, unioned: unionedList, regenerated,
+      message: `Rebased onto base and pushed with an explicit SHA lease${resolvedSuffix(pr.base.ref, droppedList, generatedList, regenerated, regenerateCommand, unionedList)}`};
   } finally { done(); }
 }
 // Local merge update (no force-push): merge the base into the PR branch, applying the same
-// opt-in deletion resolver, and push the merge commit as a fast-forward of the PR branch.
-// Used by merge-fallback when GitHub's API says the PR is not mergeable.
-function gitMerge(pr, token, {resolveDeleted = false, resolvePaths = [], remoteUrl = defaultRemote} = {}) {
-  checkHead(pr, true);
-  const {git, base, done} = gitSession(pr, token, remoteUrl);
-  const dropped = [];
-  const message = `Merge ${pr.base.ref} into ${pr.head.ref} (auto-rebase merge-fallback)`;
+// opt-in resolvers, and push the merge commit as a fast-forward of the PR branch.
+// Used by merge-fallback when GitHub's API says the PR is not mergeable, and by sweeps with
+// generated-paths. push: false is a throwaway trial that only lists the conflicting files.
+function gitMerge(pr, token, {push = true, resolveDeleted = false, resolvePaths = [], generatedPaths = [], unionPaths = [], regenerateCommand = '', regenerateRun, remoteUrl = defaultRemote} = {}) {
+  checkHead(pr, push);
+  const {dir, git, base, done} = gitSession(pr, token, remoteUrl);
+  const dropped = new Set();
+  const generated = new Set();
+  const unioned = new Set();
+  const options = {resolveDeleted, resolvePaths, generatedPaths, unionPaths};
+  const message = `Merge ${pr.base.ref} into ${pr.head.ref} (auto-rebase)`;
   try {
     try { git('merge', '--no-ff', '--no-edit', '-m', message, base); } catch {
       const conflicts = classifyConflicts(git, 'merge', pr.base.ref);
-      if (!(resolveDeleted && conflicts.length && conflicts.every(c => resolvableDeletion(c, resolvePaths)))) {
+      if (!resolvable(conflicts, options, git)) {
         try { git('merge', '--abort'); } catch { /* nothing to abort */ }
         return {ok: false, conflicts, files: conflicts.map(c => c.file),
           message: conflicts.length ? conflictMessage('Merge', conflicts) : 'Merge failed and was aborted; inspect workflow logs'};
       }
-      for (const c of conflicts) { git('rm', '-q', '--', c.file); dropped.push(c.file); }
-      git('commit', '-q', '--no-edit', '-m', `${message}\n\nAccepted deletion on ${pr.base.ref} of: ${dropped.join(', ')}`);
+      resolveStep(git, conflicts, 'merge', options, dropped, generated, unioned);
+      const notes = [];
+      if (dropped.size) notes.push(`Accepted deletion on ${pr.base.ref} of: ${[...dropped].join(', ')}`);
+      if (generated.size) notes.push(`Took ${pr.base.ref}'s version of generated files: ${[...generated].join(', ')}`);
+      if (unioned.size) notes.push(`Union-merged: ${[...unioned].join(', ')}`);
+      git('commit', '-q', '--no-edit', '--no-verify', '-m', `${message}\n\n${notes.join('\n')}`);
     }
+    const droppedList = [...dropped];
+    const generatedList = [...generated];
+    const unionedList = [...unioned];
+    if (!push) return {ok: true, files: [], dropped: droppedList, generated: generatedList, unioned: unionedList,
+      message: `Trial merge applied cleanly${resolvedSuffix(pr.base.ref, droppedList, generatedList, [], regenerateCommand, unionedList)}; nothing pushed`};
+    const regenerated = maybeRegenerate(pr, dir, git, generated, {regenerateCommand, generatedPaths, regenerateRun});
     if (git('rev-parse', 'HEAD^{tree}').trim() === git('rev-parse', `${base}^{tree}`).trim()) throw new Error('Refusing to push a branch identical to its base');
     git('push', '-q', 'head', `HEAD:refs/heads/${pr.head.ref}`);
-    return {ok: true, dropped, message: `Merged ${pr.base.ref} into the branch locally and pushed (no force-push)` +
-      (dropped.length ? `; accepted deletion on ${pr.base.ref} of: ${dropped.join(', ')}` : '')};
+    return {ok: true, dropped: droppedList, generated: generatedList, unioned: unionedList, regenerated,
+      message: `Merged ${pr.base.ref} into the branch locally and pushed (no force-push)${resolvedSuffix(pr.base.ref, droppedList, generatedList, regenerated, regenerateCommand, unionedList)}`};
   } finally { done(); }
 }
 // Compare the PR head with its base branch. Uses compareCommitsWithBasehead:
@@ -246,15 +375,65 @@ async function setLabel(github, repo, pr, label, on) {
     catch (err) { if (err.status !== 404) throw err; }
   }
 }
+const RED = new Set(['failure', 'timed_out', 'action_required', 'startup_failure', 'cancelled']);
+// Opt-in report: are the PR head's checks red? Uses the checks and statuses APIs when the
+// token can read them (the default GITHUB_TOKEN of the reusable workflow cannot: it only has
+// contents and pull-requests), and falls back to GitHub's mergeable_state otherwise.
+async function failingChecks(github, repo, pr, core) {
+  const sha = pr.head && pr.head.sha;
+  try {
+    const runs = await github.paginate(github.rest.checks.listForRef, {...repo, ref: sha, per_page: 100});
+    const list = Array.isArray(runs) ? runs : (runs.check_runs || []);
+    const names = list.filter(r => RED.has(r.conclusion)).map(r => r.name);
+    try {
+      const {data} = await github.rest.repos.getCombinedStatusForRef({...repo, ref: sha});
+      for (const st of data.statuses || []) if (['failure', 'error'].includes(st.state)) names.push(st.context);
+    } catch (err) { if (![403, 404].includes(err.status)) throw err; }
+    return names.length ? {names: [...new Set(names)], source: 'checks API'} : null;
+  } catch (err) {
+    if (![403, 404].includes(err.status)) core.warning(`#${pr.number}: could not read checks: ${err.message}`);
+    // `unstable` = a non-required status is failing or pending; `blocked` can also be a red required check.
+    return pr.mergeable_state === 'unstable' ? {names: [], source: 'mergeable_state unstable; pass a token with checks: read for names'} : null;
+  }
+}
+function cell(text) { return String(text == null ? '' : text).replace(/\|/g, '\\|').replace(/\s+/g, ' ').slice(0, 160); }
+async function writeTable(core, rows, {reportFailingChecks}) {
+  if (!rows.length || typeof core.summary.addTable !== 'function') return;
+  const head = [{data: 'PR', header: true}, {data: 'Status', header: true}, {data: 'Details', header: true}];
+  if (reportFailingChecks) head.push({data: 'Checks not green', header: true});
+  const body = rows.map(r => {
+    const row = [`#${r.number}${r.title ? ` ${cell(r.title)}` : ''}`, r.status, cell(r.message)];
+    if (reportFailingChecks) row.push(cell(r.checks) || '—');
+    return row;
+  });
+  await core.summary.addHeading('Overview', 2).addTable([head, ...body]).write();
+}
 class ConflictError extends Error {
   constructor(result) { super(result.message); this.conflicts = result.conflicts || []; }
 }
 async function run({github, context, core, numbers = '', mode = false, report = false, mergeFallback = false, rebase = gitRebase, commentOnUpdate = true, token, successMessage = 'Automatically updated this PR branch.', forkBlockedMessage = 'Check fork write permissions.', supersedeForks = false, supersedeUnionPaths = '', supersedeDraft = true, supersedeSyncMessage = '', supersede = supersedePr, delegateBots = false, merge = gitMerge,
-  resolveDeletedOnMain = false, resolveDeletedPaths = '.github/workflows/**', failOnConflict = true, conflictLabel = ''}) {
+  resolveDeletedOnMain = false, resolveDeletedPaths = '.github/workflows/**', failOnConflict = true, conflictLabel = '',
+  failOnSkippedConflicts = false, reportFailingChecks = false, failingChecksLabel = '',
+  generatedPaths = '', regenerateCommand = '', listSkippedConflicts = true}) {
   const repo = {...context.repo};
   const unionPaths = parsePaths(supersedeUnionPaths);
   const resolvePaths = parsePaths(resolveDeletedPaths);
-  const gitOptions = {resolveDeleted: resolveDeletedOnMain, resolvePaths};
+  const generated = parsePaths(generatedPaths);
+  const gitOptions = {resolveDeleted: resolveDeletedOnMain, resolvePaths, generatedPaths: generated, unionPaths, regenerateCommand: String(regenerateCommand || '')};
+  // Conflicting files for a skipped PR, from a throwaway local merge (what GitHub's "dirty"
+  // means). Best effort: on any error the skip message stays as before.
+  // A git error in the opt-in generated-files merge (not a conflict) must not fail the PR:
+  // warn and fall back to the old skip/report path.
+  const tryGeneratedMerge = pr => {
+    try { return merge(pr, token, {...gitOptions, resolveDeleted: false}); }
+    catch (err) { core.warning(`#${pr.number}: generated-paths merge failed, skipping it: ${err.message}`); return null; }
+  };
+  const listConflicts = (pr, trial) => {
+    if (!trial && listSkippedConflicts) {
+      try { trial = merge(pr, token, {...gitOptions, push: false}); } catch (err) { core.warning(`#${pr.number}: could not list conflicting files: ${err.message}`); }
+    }
+    return trial && trial.conflicts && trial.conflicts.length ? trial.conflicts : [];
+  };
   // Opt-in: replay a fork PR's commits into a base-repo branch and open a new PR.
   const supersedeOne = async pr => {
     const result = await supersede({github, repo, pr, token, draft: supersedeDraft, unionPaths, ...(supersedeSyncMessage ? {syncMessage: supersedeSyncMessage} : {})});
@@ -270,6 +449,29 @@ async function run({github, context, core, numbers = '', mode = false, report = 
   const explicit = parseNumbers(numbers);
   const selected = explicit || (await github.paginate(github.rest.pulls.list, {...repo, state: 'open', per_page: 100})).map(pr => pr.number);
   let failed = false;
+  const rows = [];
+  // Per-PR bookkeeping shared by every exit path (including the early `continue`s):
+  // conflict label, opt-in failing-checks report, and the summary table row.
+  const finish = async ({number, pr, status, message, conflictOn, updated = false, keepLabel = false}) => {
+    // Delegated bot PRs keep their label as is (unchanged from before); the bot rebases them.
+    if (pr && conflictLabel && !keepLabel) {
+      try { await setLabel(github, repo, pr, conflictLabel, conflictOn); }
+      catch (err) { core.warning(`Could not update label on #${number}: ${err.message}`); }
+    }
+    let checks = '';
+    if (pr && reportFailingChecks && !updated) {
+      const red = await failingChecks(github, repo, pr, core);
+      if (red) {
+        checks = red.names.length ? red.names.join(', ') : `failing or pending (${red.source})`;
+        core.warning(`#${number}: checks not green on ${String(pr.head && pr.head.sha).slice(0, 7)}: ${checks}`);
+      }
+      if (failingChecksLabel) {
+        try { await setLabel(github, repo, pr, failingChecksLabel, Boolean(red)); }
+        catch (err) { core.warning(`Could not update label on #${number}: ${err.message}`); }
+      }
+    }
+    rows.push({number, title: pr && pr.title, status, message, checks});
+  };
   await core.summary.addHeading('PR branch updates').write();
   for (const number of selected) {
     let message;
@@ -277,6 +479,7 @@ async function run({github, context, core, numbers = '', mode = false, report = 
     let dropped = [];
     let pr;
     let conflicted = false;
+    let generatedTry = null;
     try {
       pr = await details(github, {...repo, pull_number: number});
       if (pr.state !== 'open') throw new Error('PR is not open');
@@ -286,6 +489,7 @@ async function run({github, context, core, numbers = '', mode = false, report = 
         if (delegated) {
           core.info(`#${number}: ${delegated}`);
           await core.summary.addHeading(`#${number}`, 3).addCodeBlock(delegated, 'text').write();
+          await finish({number, pr, status: 'delegated to bot', message: delegated, keepLabel: true});
           continue;
         }
       }
@@ -303,22 +507,39 @@ async function run({github, context, core, numbers = '', mode = false, report = 
         // A conflicting fork PR can neither be rebased (no push access to forks)
         // nor merge-updated (GitHub refuses conflicts), so supersede it.
         message = await supersedeOne(pr);
+      } else if (pr.mergeable_state === 'dirty' && !mode && (generated.length || unionPaths.length) && !isFork(pr)
+        && (generatedTry = tryGeneratedMerge(pr)) && generatedTry.ok) {
+        // Opt-in generated-paths or supersede-union-paths: a sweep merges the base into
+        // the branch (no force-push) when every conflict is resolvable that way.
+        message = (generatedTry.unioned || []).length
+          ? `Union-merged allowed paths; ${generatedTry.message}`
+          : `Conflicts only in generated files; ${generatedTry.message}`;
+        dropped = generatedTry.dropped || [];
+        updated = true;
       } else if (pr.mergeable_state === 'dirty') {
         if (!mode && report) {
           const trial = gitRebase(pr, token, {push: false, ...gitOptions});
           const posted = await reportConflicts(github, repo, pr, trial);
           message = `Conflicts reported${posted ? '' : ' (already commented for this head)'}: ${trial.files.join(', ') || trial.message}`;
+          // Opt-in: a reported conflict is still an open conflict, so it turns the run red too.
+          if (failOnSkippedConflicts) { failed = true; core.error(`#${number}: ${message}`); }
           core.info(`#${number}: ${message}`);
           await core.summary.addHeading(`#${number}`, 3).addCodeBlock(message, 'text').write();
+          await finish({number, pr, status: 'conflict (reported)', message, conflictOn: true});
           continue;
         }
         if (!mode && !explicit) {
           // Scheduled sweeps skip conflicting PRs quietly instead of failing the run
           // and commenting on the same PR every few hours.
-          message = 'Skipped: conflicts need a manual rebase or a dispatch with rebase-conflicts: true';
-          core.warning(`#${number}: ${message}`);
+          const files = listConflicts(pr, generatedTry);
+          message = 'Skipped: conflicts need a manual rebase or a dispatch with rebase-conflicts: true' +
+            (files.length ? `\nConflicting files:\n${describeConflicts(files)}` : '');
+          // Opt-in: a skipped conflict turns the run red instead of a warning only.
+          if (failOnSkippedConflicts) { failed = true; core.error(`#${number}: ${message}`); }
+          else core.warning(`#${number}: ${message}`);
           core.info(`#${number}: ${message}`);
           await core.summary.addHeading(`#${number}`, 3).addCodeBlock(message, 'text').write();
+          await finish({number, pr, status: 'conflict (skipped)', message, conflictOn: true});
           continue;
         }
         if (!mode) throw new Error('Conflicts require opt-in rebase-conflicts mode');
@@ -339,8 +560,8 @@ async function run({github, context, core, numbers = '', mode = false, report = 
               await github.rest.pulls.updateBranch({...repo, pull_number: number, expected_head_sha: fresh.head.sha});
               message = `Rebase conflicted (${(result.files || []).join(', ') || 'see logs'}); merge-fallback requested a merge update (no force-push)`;
               updated = true;
-            } else if (resolveDeletedOnMain && !isFork(pr)) {
-              // GitHub's flag cannot know about the opt-in resolver: try a local merge with it.
+            } else if ((resolveDeletedOnMain || generated.length || unionPaths.length) && !isFork(pr)) {
+              // GitHub's flag cannot know about the opt-in resolvers: try a local merge with them.
               const merged = merge(fresh, token, gitOptions);
               if (!merged.ok) throw new ConflictError({...merged, message: `${result.message}\nLocal merge fallback: ${merged.message}`});
               message = `Rebase conflicted; merge-fallback: ${merged.message}`;
@@ -360,8 +581,14 @@ async function run({github, context, core, numbers = '', mode = false, report = 
         // Unresolvable conflicts: one report per PR (edited in place), optional label,
         // and red or warning depending on fail-on-conflict (default: red, as before).
         conflicted = true;
-        if (failOnConflict) failed = true;
-        else { message = `Needs a person (conflicts reported on #${number}): ${err.message}`; core.warning(`#${number}: ${message}`); }
+        // fail-on-conflict: false keeps this a warning (job green) unless
+        // fail-on-skipped-conflicts is also on: the PR still has an open conflict.
+        if (failOnConflict || failOnSkippedConflicts) failed = true;
+        if (!failOnConflict) {
+          message = `Needs a person (conflicts reported on #${number}): ${err.message}`;
+          if (failOnSkippedConflicts) core.error(`#${number}: ${message}`);
+          else core.warning(`#${number}: ${message}`);
+        }
         try { await upsertConflictReport(github, repo, pr, err.conflicts, {resolveHint: !resolveDeletedOnMain}); }
         catch (commentError) { core.warning(`Could not comment on #${number}: ${commentError.message}`); }
       } else {
@@ -369,10 +596,6 @@ async function run({github, context, core, numbers = '', mode = false, report = 
         try { await github.rest.issues.createComment({...repo, issue_number: number, body: `Auto-rebase: ${message}`}); }
         catch (commentError) { core.warning(`Could not comment on #${number}: ${commentError.message}`); }
       }
-    }
-    if (pr && conflictLabel) {
-      try { await setLabel(github, repo, pr, conflictLabel, conflicted || (pr.mergeable_state === 'dirty' && !updated)); }
-      catch (err) { core.warning(`Could not update label on #${number}: ${err.message}`); }
     }
     if (updated && dropped.length) {
       try {
@@ -387,7 +610,16 @@ async function run({github, context, core, numbers = '', mode = false, report = 
     }
     core.info(`#${number}: ${message}`);
     await core.summary.addHeading(`#${number}`, 3).addCodeBlock(message, 'text').write();
+    const status = conflicted ? 'conflict' : /^Failed/.test(message) ? 'failed' : updated ? 'updated'
+      : /Needs a maintainer/.test(message) ? 'needs a maintainer' : /^(No update required|Already up to date)/.test(message) ? 'up to date' : 'see details';
+    await finish({number, pr, status, message, updated, conflictOn: conflicted || Boolean(pr && pr.mergeable_state === 'dirty' && !updated)});
+  }
+  await writeTable(core, rows, {reportFailingChecks});
+  const skipped = rows.filter(r => r.status === 'conflict (skipped)').map(r => `#${r.number}`);
+  if (skipped.length && !failOnSkippedConflicts) {
+    core.warning(`${skipped.length} open PR(s) still have merge conflicts and were skipped: ${skipped.join(', ')}. ` +
+      'The run stays green by default; set fail-on-skipped-conflicts, conflict-label or report-conflicts to make this louder.');
   }
   if (failed) core.setFailed('One or more PR updates failed; see per-PR summary');
 }
-module.exports = {botKind, delegateBotRebase, parseNumbers, details, gitRebase, gitMerge, classifyConflicts, conflictKind, upsertConflictReport, REPORT_MARKER, reportConflicts, behindWhileFailing, behindBy, compare, run};
+module.exports = {statusEntries, failingChecks, writeTable, botKind, delegateBotRebase, parseNumbers, details, gitRebase, gitMerge, classifyConflicts, conflictKind, upsertConflictReport, REPORT_MARKER, reportConflicts, behindWhileFailing, behindBy, compare, run};
